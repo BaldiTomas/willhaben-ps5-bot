@@ -1,0 +1,42 @@
+name: willhaben-ps5
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # cada 5 minutos (GitHub puede retrasarlo)
+  workflow_dispatch:         # permite lanzarlo a mano
+
+permissions:
+  contents: write
+
+concurrency:
+  group: willhaben-bot
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      - name: Buscar anuncios nuevos
+        run: python bot.py
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
+      - name: Guardar anuncios vistos
+        run: |
+          if [ -n "$(git status --porcelain seen.json)" ]; then
+            git config user.name "willhaben-bot"
+            git config user.email "willhaben-bot@users.noreply.github.com"
+            git add seen.json
+            git commit -m "update seen.json"
+            git push
+          fi
