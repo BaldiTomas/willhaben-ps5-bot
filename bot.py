@@ -15,7 +15,10 @@ import requests
 KEYWORD = os.getenv("KEYWORD", "Playstation 5")
 PRICE_MIN = int(os.getenv("PRICE_MIN", "300"))
 PRICE_MAX = int(os.getenv("PRICE_MAX", "600"))
-ROWS = int(os.getenv("ROWS", "30"))
+ROWS = int(os.getenv("ROWS", "100"))
+# Un anuncio con ID menor al máximo ya visto solo se avisa si se publicó
+# hace menos de estos minutos (si willhaben informa la fecha).
+MAX_AGE_MIN = int(os.getenv("MAX_AGE_MIN", "60"))
 # Palabras que descartan un anuncio (separadas por coma)
 EXCLUDE_WORDS = [
     w.strip().lower()
@@ -32,7 +35,7 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 BASE_URL = "https://www.willhaben.at/iad/kaufen-und-verkaufen/marktplatz"
 STATE_FILE = Path(__file__).with_name("seen.json")
-MAX_SEEN = 1000
+MAX_SEEN = 2000
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -41,6 +44,13 @@ HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "de-AT,de;q=0.9,en;q=0.8",
 }
+
+
+def to_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
 
 
 # ---------------- Estado ----------------
@@ -52,6 +62,9 @@ def load_state():
     data.setdefault("initialized", False)
     data.setdefault("seen", [])
     data.setdefault("error_notified", False)
+    if data.get("max_id") is None and data["seen"]:
+        # Migración desde la versión anterior: el ID más alto ya visto
+        data["max_id"] = max(to_int(x) for x in data["seen"])
     return data
 
 
@@ -97,6 +110,17 @@ def search_url():
     return f"{BASE_URL}?{urlencode(params)}"
 
 
+def parse_published(raw):
+    """Devuelve la fecha de publicación en segundos epoch, o None."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if v > 1e11:  # milisegundos
+        v /= 1000
+    return v
+
+
 def parse_ads(page_html):
     m = re.search(
         r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', page_html, re.S
@@ -140,6 +164,7 @@ def parse_ads(page_html):
                 "price": price,
                 "location": attrs.get("LOCATION", ""),
                 "url": url,
+                "published": parse_published(attrs.get("PUBLISHED")),
             }
         )
     return ads
@@ -149,6 +174,18 @@ def fetch_ads():
     r = requests.get(search_url(), headers=HEADERS, timeout=30)
     r.raise_for_status()
     return parse_ads(r.text)
+
+
+def is_fresh(ad, start_max_id):
+    """True si el anuncio es realmente nuevo y no uno viejo que reapareció
+    (porque otro se vendió, bajó de precio, se renovó, etc.)."""
+    if start_max_id is None:
+        return True
+    if to_int(ad["id"]) > start_max_id:
+        return True
+    if ad["published"] and time.time() - ad["published"] <= MAX_AGE_MIN * 60:
+        return True
+    return False
 
 
 def is_relevant(ad):
@@ -193,11 +230,12 @@ def main():
     state["error_notified"] = False
 
     new_ads = [a for a in ads if a["id"] not in seen]
-    print(f"{len(ads)} anuncios leídos, {len(new_ads)} nuevos")
+    print(f"{len(ads)} anuncios leídos, {len(new_ads)} no vistos antes")
 
     if not state["initialized"]:
         # Primera ejecución: memorizar lo que ya existe sin avisar
         state["seen"].extend(a["id"] for a in new_ads)
+        state["max_id"] = max((to_int(a["id"]) for a in ads), default=0)
         state["initialized"] = True
         send_telegram(
             f"✅ Bot activado. Vigilando «{html.escape(KEYWORD)}» "
@@ -207,13 +245,26 @@ def main():
         save_state(state)
         return 0
 
-    for ad in reversed(new_ads):  # del más antiguo al más nuevo
+    start_max_id = state.get("max_id")
+    new_max_id = start_max_id or 0
+    frozen = False  # si falla un envío, no se avanza max_id para reintentar
+
+    # Del más antiguo al más nuevo (por ID)
+    for ad in sorted(new_ads, key=lambda a: to_int(a["id"])):
+        if not is_fresh(ad, start_max_id):
+            print(f"Ignorado (anuncio antiguo que reapareció): {ad['id']} {ad['title']}")
+            state["seen"].append(ad["id"])
+            continue
         if is_relevant(ad):
             if not send_telegram(format_message(ad)):
+                frozen = True
                 continue  # no se marca como visto: se reintenta en la próxima
             time.sleep(0.5)
         state["seen"].append(ad["id"])
+        if not frozen:
+            new_max_id = max(new_max_id, to_int(ad["id"]))
 
+    state["max_id"] = new_max_id
     save_state(state)
     return 0
 
