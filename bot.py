@@ -14,7 +14,7 @@ import requests
 # ---------------- Configuración (se puede cambiar con variables de entorno) ----
 KEYWORD = os.getenv("KEYWORD", "Playstation 5")
 PRICE_MIN = int(os.getenv("PRICE_MIN", "300"))
-PRICE_MAX = int(os.getenv("PRICE_MAX", "650"))
+PRICE_MAX = int(os.getenv("PRICE_MAX", "600"))
 ROWS = int(os.getenv("ROWS", "30"))
 # Palabras que descartan un anuncio (separadas por coma)
 EXCLUDE_WORDS = [
